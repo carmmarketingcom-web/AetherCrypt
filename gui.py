@@ -79,8 +79,16 @@ class AetherCryptApp(ctk.CTk):
             # Re-verify write permission & fix settings
             utils.load_settings()
             # Check license status
-            if license_module.is_pro():
+            lic_status = license_module.get_license_status()
+            raw_status = lic_status["raw_status"]
+            if raw_status == "pro":
                 self.set_status("AetherCrypt PRO initialized. All features unlocked. Environment secure.")
+            elif raw_status == "trial":
+                days = lic_status["trial_days_remaining"]
+                if days > 0:
+                    self.set_status(f"AetherCrypt Trial active — {days} day(s) remaining. All features unlocked.")
+                else:
+                    self.set_status("AetherCrypt Trial expired. Pro features locked. Decryption still available.")
             else:
                 self.set_status("AetherCrypt initialized successfully. Free Tier active. Environment secure.")
         except Exception as e:
@@ -632,8 +640,12 @@ class AetherCryptApp(ctk.CTk):
             self.doc_target_entry.insert(0, path)
 
     def execute_document_task(self):
-        # Pro feature gate
-        if not self.require_pro_feature("documents", "Document Cryptography"):
+        action = self.doc_action.get()
+        # Determine operation: "encrypt" or "decrypt" for the feature gate
+        operation = "encrypt" if "Encrypt" in action else "decrypt"
+
+        # Pro feature gate — decrypt is always allowed for prior trial/Pro users
+        if not self.require_pro_feature("documents", "Document Cryptography", operation=operation):
             return
 
         source = self.doc_source_entry.get().strip()
@@ -825,7 +837,7 @@ class AetherCryptApp(ctk.CTk):
             license_frame,
             text=license_module.get_license_display(),
             font=("Helvetica", 12, "bold"),
-            text_color="#4CAF50" if license_module.is_pro() else "#FFA726",
+            text_color="#4CAF50" if license_module.is_pro() else ("#42A5F5" if license_module.is_trial_active() else "#FFA726"),
         )
         self.license_status_lbl.grid(row=1, column=0, padx=15, pady=(0, 5), sticky="w")
 
@@ -930,9 +942,22 @@ class AetherCryptApp(ctk.CTk):
 
     def refresh_license_display(self):
         """Update the license status label and UI state."""
+        lic_status = license_module.get_license_status()
+        status_text = lic_status["message"]
+
+        # Determine color based on status
+        if lic_status["status"] == "pro":
+            color = "#4CAF50"  # green
+        elif lic_status["status"] == "trial":
+            color = "#42A5F5"  # blue
+        elif lic_status["status"] == "trial_expired":
+            color = "#FFA726"  # orange
+        else:
+            color = "#FFA726"  # orange for free
+
         self.license_status_lbl.configure(
-            text=license_module.get_license_display(),
-            text_color="#4CAF50" if license_module.is_pro() else "#FFA726",
+            text=status_text,
+            text_color=color,
         )
         # Re-generate demo key if the entry is empty
         current_entry = self.license_key_entry.get().strip()
@@ -978,12 +1003,21 @@ class AetherCryptApp(ctk.CTk):
     # ==================================================================
     # Pro Feature Gating
     # ==================================================================
-    def require_pro_feature(self, feature_name: str, feature_display_name: str = None) -> bool:
+    def require_pro_feature(self, feature_name: str, feature_display_name: str = None, operation: str = "encrypt") -> bool:
         """
         Check if the user has Pro access; show upgrade prompt if not.
+        For decrypt operations on documents, the Data Trust Guarantee ensures
+        prior trial/Pro users can always decrypt.
+
+        Parameters:
+            feature_name: Feature key to check.
+            feature_display_name: Human-readable name for the prompt.
+            operation: "encrypt" or "decrypt" — decrypt is always allowed
+                       if user has ever had trial or Pro.
+
         Returns True if access is granted, False if gated.
         """
-        if license_module.check_feature_access(feature_name):
+        if license_module.check_feature_access(feature_name, operation=operation):
             return True
 
         fname = feature_display_name or feature_name.replace("_", " ").title()
@@ -991,13 +1025,14 @@ class AetherCryptApp(ctk.CTk):
         response = messagebox.askyesno(
             "Pro Feature Locked",
             f"🔒 '{fname}' is a Pro feature.\n\n"
-            "Upgrade to AetherCrypt Pro ($29.99 one-time) to unlock:\n"
+            "Upgrade to AetherCrypt Pro ($39.99 one-time) to unlock:\n"
             "  • Document encryption/decryption (PDF, DOCX, XLSX)\n"
             "  • Advanced voice controls\n"
             "  • Batch processing\n"
             "  • Priority support\n\n"
-            "A demo Pro key has been pre-filled in Settings → License.\n"
-            "Would you like to go to the Settings tab to activate it?",
+            "💡 Don't have a license yet? Activate the pre-filled demo key\n"
+            "   in Settings → License to start your 30-day free trial.\n\n"
+            "Would you like to go to the Settings tab now?",
         )
         if response:
             self.tabview.set("Settings")
@@ -1008,12 +1043,13 @@ class AetherCryptApp(ctk.CTk):
         response = messagebox.askyesno(
             "Pro Feature Locked",
             "🔒 'Transcribe & Encrypt' and 'Transcribe & Decrypt' are Pro features.\n\n"
-            "Upgrade to AetherCrypt Pro ($29.99 one-time) to unlock:\n"
+            "Upgrade to AetherCrypt Pro ($39.99 one-time) to unlock:\n"
             "  • Advanced voice controls (speech-to-encryption)\n"
             "  • Document cryptography (PDF, DOCX, XLSX)\n"
             "  • Batch processing\n\n"
-            "A demo Pro key has been pre-filled in Settings → License.\n"
-            "Would you like to go to the Settings tab to activate it?",
+            "💡 Don't have a license yet? Activate the pre-filled demo key\n"
+            "   in Settings → License to start your 30-day free trial.\n\n"
+            "Would you like to go to the Settings tab now?",
         )
         if response:
             self.tabview.set("Settings")

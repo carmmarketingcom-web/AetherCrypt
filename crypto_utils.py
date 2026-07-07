@@ -85,65 +85,74 @@ def decrypt_aes_gcm(ciphertext_b64: str, password: str) -> str:
 # Fernet
 # ----------------------------------------------------------------------
 def encrypt_fernet(plaintext: str, password: str) -> str:
-    """Encrypt using Fernet symmetric encryption. Password derived via PBKDF2."""
+    """Encrypt using Fernet symmetric encryption.
+
+    Uses deterministic flag-byte routing for reliable decryption:
+      - Flag byte 0x00: Direct Fernet key (password IS a 32-byte base64 key)
+      - Flag byte 0x01: Password-derived key with random PBKDF2 salt
+
+    Output: base64(flag [1 byte] [+ salt 16 bytes if flag=0x01] + Fernet token)
+    """
     try:
-        # Check if password is already a valid Fernet key
+        # Check if password is already a valid 32-byte base64-encoded Fernet key
         try:
-            # Fernet key must be 32 base64-encoded bytes
             key_bytes = base64.urlsafe_b64decode(password.encode('utf-8'))
             if len(key_bytes) == 32:
+                # Direct Fernet key — no derivation, flag 0x00
                 key = password.encode('utf-8')
-            else:
-                raise ValueError()
-        except:
-            # Otherwise derive a key using fixed-salt PBKDF2 for password entry
-            salt = b'AetherCryptSaltFixed'  # We use a reproducible salt for standard Fernet pass, or prepend salt
-            # To be standard and support dynamic salts, let's write salt to beginning of message
-            salt = os.urandom(16)
-            derived = derive_key(password, salt, 32)
-            key = base64.urlsafe_b64encode(derived)
-        
+                fernet = Fernet(key)
+                encrypted_bytes = fernet.encrypt(plaintext.encode('utf-8'))
+                return base64.b64encode(b'\x00' + encrypted_bytes).decode('utf-8')
+        except Exception:
+            pass
+
+        # Password-derived key with random salt — flag 0x01
+        salt = os.urandom(16)
+        derived = derive_key(password, salt, 32)
+        key = base64.urlsafe_b64encode(derived)
         fernet = Fernet(key)
         encrypted_bytes = fernet.encrypt(plaintext.encode('utf-8'))
-        
-        # If we used a dynamic salt, prepend base64 of salt
-        if 'salt' in locals():
-            return base64.b64encode(salt + encrypted_bytes).decode('utf-8')
-        return encrypted_bytes.decode('utf-8')
+        return base64.b64encode(b'\x01' + salt + encrypted_bytes).decode('utf-8')
     except Exception as e:
         logger.error(f"Fernet Encryption failed: {e}")
         raise ValueError(f"Fernet Encryption failed: {e}")
 
 def decrypt_fernet(ciphertext: str, password: str) -> str:
-    """Decrypt using Fernet symmetric encryption."""
+    """Decrypt using Fernet symmetric encryption.
+
+    Reads the flag byte (0x00 = direct key, 0x01 = derived with salt)
+    to determine the exact encryption path used.
+    """
     try:
-        # Try if ciphertext has a prepended salt (is a double-base64 structure)
-        try:
-            combined = base64.b64decode(ciphertext.encode('utf-8'))
-            if len(combined) > 16:
-                salt = combined[:16]
-                fernet_data = combined[16:]
-                derived = derive_key(password, salt, 32)
-                key = base64.urlsafe_b64encode(derived)
-                fernet = Fernet(key)
-                return fernet.decrypt(fernet_data).decode('utf-8')
-        except:
-            pass
-        
-        # Fallback to direct key/password attempt
-        try:
+        combined = base64.b64decode(ciphertext.encode('utf-8'))
+        if len(combined) < 2:
+            raise ValueError("Invalid ciphertext structure (too short).")
+
+        flag = combined[0]
+
+        if flag == 0x00:
+            # Direct Fernet key (no derivation)
+            fernet_data = combined[1:]
             key_bytes = base64.urlsafe_b64decode(password.encode('utf-8'))
-            if len(key_bytes) == 32:
-                key = password.encode('utf-8')
-            else:
-                raise ValueError()
-        except:
-            salt = b'AetherCryptSaltFixed'
+            if len(key_bytes) != 32:
+                raise ValueError("Password is not a valid 32-byte Fernet key for flag=0x00.")
+            key = password.encode('utf-8')
+            fernet = Fernet(key)
+            return fernet.decrypt(fernet_data).decode('utf-8')
+
+        elif flag == 0x01:
+            # Password-derived key with salt
+            if len(combined) < 18:  # 1 (flag) + 16 (salt) + at least 1 byte
+                raise ValueError("Invalid derived ciphertext structure.")
+            salt = combined[1:17]
+            fernet_data = combined[17:]
             derived = derive_key(password, salt, 32)
             key = base64.urlsafe_b64encode(derived)
-            
-        fernet = Fernet(key)
-        return fernet.decrypt(ciphertext.encode('utf-8')).decode('utf-8')
+            fernet = Fernet(key)
+            return fernet.decrypt(fernet_data).decode('utf-8')
+
+        else:
+            raise ValueError(f"Unknown Fernet encryption flag: {flag}. Data may be corrupted.")
     except Exception as e:
         logger.error(f"Fernet Decryption failed: {e}")
         raise ValueError(f"Fernet Decryption failed. Verify key/password. Error: {e}")
@@ -271,23 +280,55 @@ def xor_cipher(text: str, key: str) -> str:
     return base64.b64encode(out).decode('utf-8')
 
 def xor_decipher(b64_text: str, key: str) -> str:
+    """
+    Decrypt XOR ciphertext, handling both base64-encoded and raw input.
+
+    Decides which decoding path to use by trying both and picking the result
+    with the higher English readability score. This resolves the ambiguity
+    when input looks like valid base64 but is actually raw ciphertext.
+    """
     if not key:
         return b64_text
+
+    candidates = []
+    key_bytes = key.encode('utf-8')
+
+    # Attempt 1: Base64 decode then XOR
     try:
         text_bytes = base64.b64decode(b64_text.encode('utf-8'))
-        key_bytes = key.encode('utf-8')
         out = bytearray()
         for i, b in enumerate(text_bytes):
             out.append(b ^ key_bytes[i % len(key_bytes)])
-        return out.decode('utf-8', errors='replace')
+        decoded_b64 = out.decode('utf-8', errors='replace')
+        score_b64 = calculate_english_score(decoded_b64)
+        candidates.append((score_b64, decoded_b64))
     except Exception:
-        # Fallback to plain XOR if base64 decoding fails (user pasted raw text)
-        key_bytes = key.encode('utf-8')
+        pass
+
+    # Attempt 2: Raw byte XOR directly on input string
+    try:
         text_bytes = b64_text.encode('utf-8')
         out = bytearray()
         for i, b in enumerate(text_bytes):
             out.append(b ^ key_bytes[i % len(key_bytes)])
-        return out.decode('utf-8', errors='replace')
+        decoded_raw = out.decode('utf-8', errors='replace')
+        score_raw = calculate_english_score(decoded_raw)
+        candidates.append((score_raw, decoded_raw))
+    except Exception:
+        pass
+
+    if candidates:
+        # Return the result with the highest English readability score
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        logger.debug(f"xor_decipher: chosen path scored {candidates[0][0]:.1f}/100")
+        return candidates[0][1]
+
+    # Ultimate fallback: raw XOR with no scoring
+    text_bytes = b64_text.encode('utf-8')
+    out = bytearray()
+    for i, b in enumerate(text_bytes):
+        out.append(b ^ key_bytes[i % len(key_bytes)])
+    return out.decode('utf-8', errors='replace')
 
 # 5. Reverse Cipher
 def reverse_cipher(text: str) -> str:
