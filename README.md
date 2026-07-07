@@ -146,7 +146,7 @@ AetherCrypt uses a **Freemium / Paid License** model:
 - Basic voice transcription
 - Operation history
 
-### 🔑 Pro Tier ($29.99 one-time)
+### 🔑 Pro Tier ($39.99 one-time)
 - **Document Cryptography**: Encrypt/Decrypt PDF, DOCX, and XLSX files
 - **Advanced Voice Controls**: Speech-to-encryption and speech-to-decryption
 - **Batch Processing**: Process multiple files in sequence

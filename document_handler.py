@@ -1,5 +1,6 @@
 import os
 import logging
+import warnings
 
 logger = logging.getLogger("AetherCrypt.documents")
 
@@ -25,13 +26,49 @@ try:
 except ImportError:
     logger.warning("openpyxl is not installed. XLSX operations will degrade.")
 
+# ------------------------------------------------------------------
+# Safety limits for large documents
+# ------------------------------------------------------------------
+MAX_FILE_SIZE_MB = 50
+MAX_PDF_PAGES = 500
+MAX_XLSX_ROWS = 10000
+
+
+def _get_file_size_mb(file_path: str) -> float:
+    """Get file size in megabytes."""
+    try:
+        return os.path.getsize(file_path) / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+
+def check_file_size(file_path: str) -> str:
+    """
+    Check if a file is unusually large and return a warning message (empty if OK).
+    Does NOT raise — caller decides how to handle.
+    """
+    size_mb = _get_file_size_mb(file_path)
+    if size_mb > MAX_FILE_SIZE_MB:
+        msg = (f"⚠ File is {size_mb:.1f} MB — larger than the recommended {MAX_FILE_SIZE_MB} MB. "
+               "Processing will load the entire content into memory. "
+               "Consider splitting the file or using a smaller document.")
+        logger.warning(msg)
+        return msg
+    return ""
+
 
 def read_document(file_path: str) -> str:
     """
     Read text content from .pdf, .docx, .xlsx, or .txt files.
+    Includes safety limits and memory warnings for very large documents.
     """
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"The file '{file_path}' does not exist.")
+
+    # Check file size before reading
+    size_warning = check_file_size(file_path)
+    if size_warning:
+        logger.warning(size_warning)
 
     ext = os.path.splitext(file_path)[1].lower()
     logger.info(f"Attempting to read document: {file_path} (Extension: {ext})")
@@ -45,8 +82,16 @@ def read_document(file_path: str) -> str:
             raise RuntimeError("PDF library (pypdf) is not available. Please run Auto-Fix.")
         try:
             reader = pypdf.PdfReader(file_path)
+            total_pages = len(reader.pages)
+            if total_pages > MAX_PDF_PAGES:
+                logger.warning(
+                    f"PDF has {total_pages} pages — exceeds limit of {MAX_PDF_PAGES}. "
+                    f"Only the first {MAX_PDF_PAGES} pages will be processed."
+                )
             text_parts = []
             for idx, page in enumerate(reader.pages):
+                if idx >= MAX_PDF_PAGES:
+                    break
                 page_text = page.extract_text()
                 if page_text:
                     text_parts.append(page_text)
@@ -80,13 +125,23 @@ def read_document(file_path: str) -> str:
         try:
             wb = openpyxl.load_workbook(file_path, data_only=True)
             text_lines = []
+            total_rows = 0
             for sheet_name in wb.sheetnames:
                 sheet = wb[sheet_name]
                 text_lines.append(f"=== Sheet: {sheet_name} ===")
                 for row in sheet.iter_rows(values_only=True):
+                    total_rows += 1
+                    if total_rows > MAX_XLSX_ROWS:
+                        logger.warning(
+                            f"XLSX has more than {MAX_XLSX_ROWS} rows — "
+                            f"truncating at row {MAX_XLSX_ROWS}."
+                        )
+                        break
                     row_vals = [str(val) if val is not None else "" for val in row]
-                    if any(row_vals): # skip completely empty rows
+                    if any(row_vals):  # skip completely empty rows
                         text_lines.append("\t".join(row_vals))
+                if total_rows > MAX_XLSX_ROWS:
+                    break
             return "\n".join(text_lines)
         except Exception as e:
             logger.error(f"Failed to read XLSX: {e}")
@@ -167,11 +222,14 @@ def create_minimal_pdf(file_path: str, text: str):
     Creates a completely valid PDF 1.4 file from scratch containing the text lines.
     Handles multiple pages and proper line-wrapping to Courier monospace font.
     No extra dependencies.
+
+    Memory-safe: writes pages to disk incrementally instead of building
+    all PDF objects in memory before flushing.
     """
     # 1. Word wrap the text to standard page margins (80 chars wide)
     lines = []
     for line in text.split('\n'):
-        line = line.replace('(', '\\(').replace(')', '\\)') # escape parentheses for PDF string compatibility
+        line = line.replace('(', '\\(').replace(')', '\\)')  # escape parentheses
         while len(line) > 80:
             lines.append(line[:80])
             line = line[80:]
@@ -189,77 +247,101 @@ def create_minimal_pdf(file_path: str, text: str):
     if current_page or not pages:
         pages.append(current_page)
 
-    # 3. Compile PDF objects sequentially with byte offset calculations
-    body_parts = []
-    offsets = []
-    
-    # Helper to append an object and save its offset
-    def add_object(obj_num, content_str):
-        current_offset = sum(len(part) for part in body_parts)
-        offsets.append((obj_num, current_offset))
-        body_parts.append(f"{obj_num} 0 obj\n{content_str}\nendobj\n")
-
-    # Fixed header
-    header = "%PDF-1.4\n"
-    body_parts.append(header)
-
-    # Calculate object numbers:
-    # Obj 1: Catalog
-    # Obj 2: Pages (Parent)
-    # Obj 3: Font
-    # Obj 4 + 2*i: Page object (for page i)
-    # Obj 5 + 2*i: Content stream object (for page i)
-
-    # We will generate page refs dynamically
     num_pages = len(pages)
-    page_refs = " ".join(f"{4 + 2*i} 0 R" for i in range(num_pages))
 
-    # Catalog & Pages Parent & Font
-    add_object(1, "<< /Type /Catalog /Pages 2 0 R >>")
-    add_object(2, f"<< /Type /Pages /Kids [ {page_refs} ] /Count {num_pages} >>")
-    add_object(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
-
-    for i, page_lines in enumerate(pages):
-        page_obj_num = 4 + 2*i
-        stream_obj_num = 5 + 2*i
-
-        # Construct text stream content
-        stream_text = "BT\n/F1 10 Tf\n12 TL\n50 780 Td\n"
-        for line in page_lines:
-            # Tj displays a string, T* starts a new line
-            stream_text += f"({line}) Tj T*\n"
-        stream_text += "ET\n"
-        
-        stream_bytes = stream_text.encode('utf-8')
-        stream_len = len(stream_bytes)
-
-        # Content stream object
-        stream_content = f"<< /Length {stream_len} >>\nstream\n{stream_text}endstream"
-        
-        # Add page object and stream object
-        add_object(page_obj_num, f"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /MediaBox [0 0 595 842] /Contents {stream_obj_num} 0 R >>")
-        add_object(stream_obj_num, stream_content)
-
-    # 4. Write XRef Table
-    xref_offset = sum(len(part) for part in body_parts)
-    
-    xref_content = "xref\n"
-    # 0 to len(offsets) + 1 objects (including object 0)
-    xref_content += f"0 {len(offsets) + 1}\n"
-    xref_content += "0000000000 65535 f \n" # Object 0 is always free
-    for obj_num, offset in offsets:
-        # Offsets must be formatted to 10 digits
-        xref_content += f"{offset:010d} 00000 n \n"
-
-    trailer_content = f"trailer\n<< /Size {len(offsets) + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
-    
-    # Complete file output
+    # 3. Stream PDF to disk — write objects incrementally to avoid
+    #    building the entire document in memory at once.
+    #    We pre-calculate offsets by writing to a temp structure,
+    #    but since PDF requires cross-reference offsets, we compute
+    #    them sequentially as we go.
     with open(file_path, 'wb') as f:
-        # Write body parts
-        for part in body_parts:
-            f.write(part.encode('utf-8'))
-        # Write xref & trailer
-        f.write(xref_content.encode('utf-8'))
-        f.write(trailer_content.encode('utf-8'))
+        # Write header
+        f.write(b"%PDF-1.4\n")
 
-    logger.info(f"Successfully generated offline PDF document with {num_pages} page(s) at: {file_path}")
+        # We'll track offsets as we write — each write increases
+        # the file position (f.tell() gives the next byte offset).
+        offsets = {}  # obj_num -> file offset
+
+        def write_obj(obj_num, content_str):
+            """Write a PDF object and record its byte offset."""
+            offsets[obj_num] = f.tell()
+            f.write(f"{obj_num} 0 obj\n{content_str}\nendobj\n".encode('utf-8'))
+
+        # Catalog & Pages Parent & Font — write first
+        write_obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+
+        # Pages parent (we'll come back to update this after writing pages)
+        pages_parent_offset = f.tell()
+        # Placeholder — will be overwritten after we know page refs
+        pages_placeholder = f"<< /Type /Pages /Kids [ ] /Count 0 >>\nendobj\n".encode('utf-8')
+        f.write(b"2 0 obj\n" + pages_placeholder)
+        pages_parent_end_offset = f.tell()  # where the next object starts
+
+        write_obj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
+
+        # Write each page and its content stream
+        for i, page_lines in enumerate(pages):
+            page_obj_num = 4 + 2 * i
+            stream_obj_num = 5 + 2 * i
+
+            # Construct text stream
+            stream_text = "BT\n/F1 10 Tf\n12 TL\n50 780 Td\n"
+            for line in page_lines:
+                stream_text += f"({line}) Tj T*\n"
+            stream_text += "ET\n"
+
+            stream_bytes = stream_text.encode('utf-8')
+            stream_len = len(stream_bytes)
+
+            # Content stream object
+            stream_content = (
+                f"<< /Length {stream_len} >>\nstream\n"
+                f"{stream_text}endstream"
+            )
+            write_obj(stream_obj_num, stream_content)
+
+            # Page object
+            page_content = (
+                f"<< /Type /Page /Parent 2 0 R "
+                f"/Resources << /Font << /F1 3 0 R >> >> "
+                f"/MediaBox [0 0 595 842] /Contents {stream_obj_num} 0 R >>"
+            )
+            write_obj(page_obj_num, page_content)
+
+        # Now go back and fill in the Pages parent with the correct kids
+        # Build the page reference list
+        page_refs = " ".join(f"{4 + 2 * i} 0 R" for i in range(num_pages))
+        corrected_parent = (
+            f"<< /Type /Pages /Kids [ {page_refs} ] /Count {num_pages} >>"
+        )
+        f.seek(pages_parent_offset)
+        f.write(f"2 0 obj\n{corrected_parent}\nendobj\n".encode('utf-8'))
+        f.seek(0, 2)  # Seek to end of file (2 = SEEK_END)
+
+        # Write cross-reference table
+        xref_offset = f.tell()
+        num_objects = 4 + 2 * num_pages  # obj 0 + 1..(4+2n-1)
+        # Actually we need the max object number + 1
+        max_obj = 4 + 2 * (num_pages - 1) + 1 if num_pages > 0 else 5
+        xref_entries = num_objects  # obj 0 is always free
+
+        xref_content = f"xref\n0 {xref_entries + 1}\n"
+        xref_content += "0000000000 65535 f \n"  # object 0
+
+        for obj_num in range(1, xref_entries + 1):
+            offset = offsets.get(obj_num, 0)
+            xref_content += f"{offset:010d} 00000 n \n"
+
+        f.write(xref_content.encode('utf-8'))
+
+        # Write trailer
+        trailer = (
+            f"trailer\n<< /Size {xref_entries + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        )
+        f.write(trailer.encode('utf-8'))
+
+    logger.info(
+        f"Successfully generated offline PDF document with {num_pages} page(s) "
+        f"at: {file_path}"
+    )
